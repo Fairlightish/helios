@@ -27,6 +27,7 @@
 //! | `UmdFreeThreaded` | DWORD | `true` (explicit 0 reverts the threading surface) |
 //! | `UmdCommandLists` | DWORD | `true` (explicit 0 reverts to emulated lists) |
 //! | `UmdDeferredDiagnostics` | DWORD | `false` (diagnostic atomics, opt-in) |
+//! | `UmdTimestampCalibrationCompat` | DWORD | `false` (UE timestamp-calibration compatibility, opt-in) |
 //!
 //! ⛔ **`PresentGateUs` and `PresentOrder` were DELETED 2026-07-29 by owner
 //! directive and must not come back.** They were the producer-side CPU
@@ -269,12 +270,32 @@ pub(crate) static UMD_COMMAND_LISTS: BoolKnob = BoolKnob::new(c"UmdCommandLists"
 /// OFF means a timed run does no diagnostic atomic RMW at all.
 pub(crate) static UMD_DEFERRED_DIAGNOSTICS: BoolKnob = BoolKnob::new(c"UmdDeferredDiagnostics", false);
 
+/// Treat a completed, non-zero-frequency D3D11 timestamp-disjoint result as
+/// continuous.
+///
+/// Unreal Engine 5.7 retries its startup calibration ten times and leaves its
+/// `TOptional<FTimestampCalibration>` unset if every completed disjoint query
+/// reports `Disjoint`, then dereferences that optional while starting the
+/// rendering thread. Helios ultimately implements D3D11 timestamps with a
+/// single Vulkan timestamp domain whose fixed frequency is returned alongside
+/// the result, so the result can be used when that frequency is non-zero.
+///
+/// The opt-in also logs the original disjoint value, frequency, and direct
+/// timestamp results (rate limited), so a deployment is diagnostic as well as
+/// a narrow workaround. Pending and failed queries are never rewritten.
+///
+/// Absent = OFF. Read once per process; set
+/// `HKLM\SOFTWARE\Helios!UmdTimestampCalibrationCompat=1` before launching the
+/// app.
+pub(crate) static UMD_TIMESTAMP_CALIBRATION_COMPAT: BoolKnob =
+    BoolKnob::new(c"UmdTimestampCalibrationCompat", false);
+
 /// The knob inventory, so the set is enumerable instead of grep-discoverable.
 ///
 /// Each entry is `(value name, resolved value as text)`. Resolving forces every
 /// `OnceLock`, which is why this is not called on any hot path — it exists for
 /// a one-shot dump at load, and for anyone asking "what knobs are there".
-pub(crate) fn resolved_inventory() -> [(&'static str, u32); 10] {
+pub(crate) fn resolved_inventory() -> [(&'static str, u32); 11] {
     [
         ("UmdTrace", UMD_TRACE.get() as u32),
         ("FeatureLevel11", FEATURE_LEVEL_11.get()),
@@ -286,7 +307,20 @@ pub(crate) fn resolved_inventory() -> [(&'static str, u32); 10] {
         ("UmdFreeThreaded", UMD_FREE_THREADED.get() as u32),
         ("UmdCommandLists", UMD_COMMAND_LISTS.get() as u32),
         ("UmdDeferredDiagnostics", UMD_DEFERRED_DIAGNOSTICS.get() as u32),
+        (
+            "UmdTimestampCalibrationCompat",
+            UMD_TIMESTAMP_CALIBRATION_COMPAT.get() as u32,
+        ),
     ]
+}
+
+/// Whether completed D3D11 timestamp calibration results use the UE 5.7
+/// compatibility path.
+///
+/// `HKLM\SOFTWARE\Helios!UmdTimestampCalibrationCompat` (REG_DWORD), read once
+/// per process. Absent = OFF. See [`UMD_TIMESTAMP_CALIBRATION_COMPAT`].
+pub(crate) fn timestamp_calibration_compat() -> bool {
+    UMD_TIMESTAMP_CALIBRATION_COMPAT.get()
 }
 
 // ── The typed accessors ──────────────────────────────────────────────────────

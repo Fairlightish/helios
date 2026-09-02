@@ -6,6 +6,9 @@ use super::*;
 
 // --- Queries / counters -----------------------------------------------------
 
+/// Shared rate cap for the timestamp-calibration compatibility diagnostics.
+pub(crate) static TIMESTAMP_CALIBRATION_LOG_COUNT: LogThrottle = LogThrottle::new();
+
 pub(crate) unsafe extern "C" fn calc_size_query(
     _h: Hdevice,
     _a: *const ddi::D3D10DDIARG_CREATEQUERY,
@@ -101,6 +104,41 @@ pub(crate) unsafe extern "C" fn query_get_data(
             set_runtime_error(h, crate::hr::DXGI_DDI_ERR_WASSTILLDRAWING);
         } else if hr < 0 {
             set_runtime_error(h, hr);
+        } else if crate::timestamp_calibration_compat() && !data.is_null() {
+            // UE 5.7's D3D11 startup calibration abandons the calibration
+            // after ten completed DISJOINT results, then dereferences the
+            // empty optional as soon as its first timestamp query completes.
+            // Helios/DXVK uses one fixed-frequency Vulkan timestamp domain, so
+            // a completed result with a non-zero frequency is continuous for
+            // this purpose. Keep this opt-in and inspect only exact-size
+            // outputs; pending/failed queries never reach this branch.
+            let desc = q.GetDesc();
+
+            if desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT
+                && data_size as usize == core::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>()
+            {
+                let result = &mut *data.cast::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>();
+                let original_disjoint = result.Disjoint.as_bool();
+                if TIMESTAMP_CALIBRATION_LOG_COUNT.first_n(32).is_some() {
+                    log_error!(
+                        "timestamp calibration disjoint: frequency={} disjoint={} -> {}",
+                        result.Frequency,
+                        original_disjoint,
+                        original_disjoint && result.Frequency == 0
+                    );
+                }
+                if result.Frequency != 0 {
+                    result.Disjoint = BOOL(0);
+                }
+            } else if desc.Query == D3D11_QUERY_TIMESTAMP
+                && data_size as usize == core::mem::size_of::<u64>()
+                && TIMESTAMP_CALIBRATION_LOG_COUNT.first_n(32).is_some()
+            {
+                log_error!(
+                    "timestamp calibration sample: value={}",
+                    *data.cast::<u64>()
+                );
+            }
         }
     }
 }
