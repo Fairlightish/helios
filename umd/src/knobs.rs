@@ -27,7 +27,7 @@
 //! | `UmdFreeThreaded` | DWORD | `true` (explicit 0 reverts the threading surface) |
 //! | `UmdCommandLists` | DWORD | `true` (explicit 0 reverts to emulated lists) |
 //! | `UmdDeferredDiagnostics` | DWORD | `false` (diagnostic atomics, opt-in) |
-//! | `UmdTimestampCalibrationCompat` | DWORD | `false` (UE timestamp-calibration compatibility, opt-in) |
+//! | `UmdTimestampCalibrationWait` | DWORD | `false` (UE timestamp-calibration compatibility, opt-in) |
 //!
 //! ⛔ **`PresentGateUs` and `PresentOrder` were DELETED 2026-07-29 by owner
 //! directive and must not come back.** They were the producer-side CPU
@@ -270,25 +270,28 @@ pub(crate) static UMD_COMMAND_LISTS: BoolKnob = BoolKnob::new(c"UmdCommandLists"
 /// OFF means a timed run does no diagnostic atomic RMW at all.
 pub(crate) static UMD_DEFERRED_DIAGNOSTICS: BoolKnob = BoolKnob::new(c"UmdDeferredDiagnostics", false);
 
-/// Treat a completed, non-zero-frequency D3D11 timestamp-disjoint result as
-/// continuous.
+/// Briefly wait for UE 5.7's two startup timestamp-calibration queries when an
+/// earlier event query has completed but DXVK still reports their data pending.
 ///
-/// Unreal Engine 5.7 retries its startup calibration ten times and leaves its
-/// `TOptional<FTimestampCalibration>` unset if every completed disjoint query
-/// reports `Disjoint`, then dereferences that optional while starting the
-/// rendering thread. Helios ultimately implements D3D11 timestamps with a
-/// single Vulkan timestamp domain whose fixed frequency is returned alongside
-/// the result, so the result can be used when that frequency is non-zero.
+/// UE's calibration emits disjoint-begin, timestamp-end, disjoint-end and then
+/// an event query. It waits for the event, but reads each timestamp query only
+/// once. Event completion does not guarantee that timestamp query readback is
+/// already visible; Epic documented that ordering assumption as a cause of
+/// D3D11 GPU-profiler crashes (UE-295331). If all ten attempts hit that window,
+/// UE leaves `TOptional<FTimestampCalibration>` unset and dereferences it while
+/// starting the rendering thread.
 ///
-/// The opt-in also logs the original disjoint value, frequency, and direct
-/// timestamp results (rate limited), so a deployment is diagnostic as well as
-/// a narrow workaround. Pending and failed queries are never rewritten.
+/// This opt-in tracks only the first disjoint query and the immediately
+/// following timestamp query created by a D3D11 device (the pair created by
+/// `FD3D11DynamicRHI::CalibrateTimers`). A pending read on either is retried for
+/// at most 100 ms. No query result is fabricated or rewritten, and all later
+/// timestamp queries retain the normal non-blocking path.
 ///
 /// Absent = OFF. Read once per process; set
-/// `HKLM\SOFTWARE\Helios!UmdTimestampCalibrationCompat=1` before launching the
+/// `HKLM\SOFTWARE\Helios!UmdTimestampCalibrationWait=1` before launching the
 /// app.
-pub(crate) static UMD_TIMESTAMP_CALIBRATION_COMPAT: BoolKnob =
-    BoolKnob::new(c"UmdTimestampCalibrationCompat", false);
+pub(crate) static UMD_TIMESTAMP_CALIBRATION_WAIT: BoolKnob =
+    BoolKnob::new(c"UmdTimestampCalibrationWait", false);
 
 /// The knob inventory, so the set is enumerable instead of grep-discoverable.
 ///
@@ -308,19 +311,18 @@ pub(crate) fn resolved_inventory() -> [(&'static str, u32); 11] {
         ("UmdCommandLists", UMD_COMMAND_LISTS.get() as u32),
         ("UmdDeferredDiagnostics", UMD_DEFERRED_DIAGNOSTICS.get() as u32),
         (
-            "UmdTimestampCalibrationCompat",
-            UMD_TIMESTAMP_CALIBRATION_COMPAT.get() as u32,
+            "UmdTimestampCalibrationWait",
+            UMD_TIMESTAMP_CALIBRATION_WAIT.get() as u32,
         ),
     ]
 }
 
-/// Whether completed D3D11 timestamp calibration results use the UE 5.7
-/// compatibility path.
+/// Whether UE 5.7's startup timestamp calibration uses the bounded-wait path.
 ///
-/// `HKLM\SOFTWARE\Helios!UmdTimestampCalibrationCompat` (REG_DWORD), read once
-/// per process. Absent = OFF. See [`UMD_TIMESTAMP_CALIBRATION_COMPAT`].
-pub(crate) fn timestamp_calibration_compat() -> bool {
-    UMD_TIMESTAMP_CALIBRATION_COMPAT.get()
+/// `HKLM\SOFTWARE\Helios!UmdTimestampCalibrationWait` (REG_DWORD), read once
+/// per process. Absent = OFF. See [`UMD_TIMESTAMP_CALIBRATION_WAIT`].
+pub(crate) fn timestamp_calibration_wait() -> bool {
+    UMD_TIMESTAMP_CALIBRATION_WAIT.get()
 }
 
 // ── The typed accessors ──────────────────────────────────────────────────────

@@ -9,6 +9,47 @@ use super::*;
 /// Shared rate cap for the timestamp-calibration compatibility diagnostics.
 pub(crate) static TIMESTAMP_CALIBRATION_LOG_COUNT: LogThrottle = LogThrottle::new();
 
+/// The first disjoint query and the first timestamp query created after it.
+/// UE 5.7 creates this exact pair in `FD3D11DynamicRHI::CalibrateTimers` before
+/// initializing the new GPU profiler. The UMD is loaded per D3D11 device, so
+/// these process-module statics identify one device's startup pair.
+static CALIBRATION_DISJOINT_QUERY: AtomicUsize = AtomicUsize::new(0);
+static CALIBRATION_TIMESTAMP_QUERY: AtomicUsize = AtomicUsize::new(0);
+
+fn track_timestamp_calibration_query(query: &ID3D11Query, query_type: D3D11_QUERY) {
+    if !crate::timestamp_calibration_wait() {
+        return;
+    }
+
+    let raw = Interface::as_raw(query) as usize;
+    if query_type == D3D11_QUERY_TIMESTAMP_DISJOINT {
+        if CALIBRATION_DISJOINT_QUERY
+            .compare_exchange(0, raw, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            log_error!("timestamp calibration tracking: disjoint={raw:#x}");
+        }
+    } else if query_type == D3D11_QUERY_TIMESTAMP
+        && CALIBRATION_DISJOINT_QUERY.load(Ordering::Relaxed) != 0
+        && CALIBRATION_TIMESTAMP_QUERY
+            .compare_exchange(0, raw, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        log_error!("timestamp calibration tracking: timestamp={raw:#x}");
+    }
+}
+
+fn timestamp_calibration_query_kind(query: &ID3D11Query) -> Option<&'static str> {
+    let raw = Interface::as_raw(query) as usize;
+    if raw == CALIBRATION_DISJOINT_QUERY.load(Ordering::Relaxed) {
+        Some("disjoint")
+    } else if raw == CALIBRATION_TIMESTAMP_QUERY.load(Ordering::Relaxed) {
+        Some("timestamp")
+    } else {
+        None
+    }
+}
+
 pub(crate) unsafe extern "C" fn calc_size_query(
     _h: Hdevice,
     _a: *const ddi::D3D10DDIARG_CREATEQUERY,
@@ -35,6 +76,7 @@ pub(crate) unsafe extern "C" fn create_query(
     match device.CreateQuery(&desc, Some(&mut q)) {
         Ok(()) => {
             if let Some(query) = q {
+                track_timestamp_calibration_query(&query, desc.Query);
                 store_com(h_query, query);
             }
         }
@@ -92,26 +134,57 @@ pub(crate) unsafe extern "C" fn query_get_data(
         // for a timestamp-disjoint query, for example). Preserve the raw
         // HRESULT and translate it through the core-layer callback exactly as
         // PFND3D10DDI_QUERYGETDATA requires.
-        let hr = (Interface::vtable(&*context).GetData)(
-            Interface::as_raw(&*context),
-            Interface::as_raw(&async_),
-            data,
-            data_size,
-            flags,
-        )
-        .0;
+        let get_data = || {
+            (Interface::vtable(&*context).GetData)(
+                Interface::as_raw(&*context),
+                Interface::as_raw(&async_),
+                data,
+                data_size,
+                flags,
+            )
+            .0
+        };
+        let mut hr = get_data();
+
+        let calibration_wait_enabled = crate::timestamp_calibration_wait();
+        let calibration_kind = if calibration_wait_enabled {
+            timestamp_calibration_query_kind(&*q)
+        } else {
+            None
+        };
+        if hr == crate::hr::S_FALSE
+            && flags == 0
+            && calibration_wait_enabled
+            && calibration_kind.is_some()
+        {
+            // UE flushes before polling its event query, but event completion
+            // can become visible before timestamp-query readback. Wait only on
+            // the two startup calibration objects, and retain S_FALSE if the
+            // bounded window expires.
+            let started = std::time::Instant::now();
+            let timeout = std::time::Duration::from_millis(100);
+            let mut polls = 0usize;
+            while hr == crate::hr::S_FALSE && started.elapsed() < timeout {
+                std::thread::yield_now();
+                hr = get_data();
+                polls += 1;
+            }
+            if TIMESTAMP_CALIBRATION_LOG_COUNT.first_n(32).is_some() {
+                log_error!(
+                    "timestamp calibration wait: kind={} polls={} elapsed_us={} hr={:#010x}",
+                    calibration_kind.unwrap_or("unknown"),
+                    polls,
+                    started.elapsed().as_micros(),
+                    hr as u32
+                );
+            }
+        }
+
         if hr == crate::hr::S_FALSE {
             set_runtime_error(h, crate::hr::DXGI_DDI_ERR_WASSTILLDRAWING);
         } else if hr < 0 {
             set_runtime_error(h, hr);
-        } else if crate::timestamp_calibration_compat() && !data.is_null() {
-            // UE 5.7's D3D11 startup calibration abandons the calibration
-            // after ten completed DISJOINT results, then dereferences the
-            // empty optional as soon as its first timestamp query completes.
-            // Helios/DXVK uses one fixed-frequency Vulkan timestamp domain, so
-            // a completed result with a non-zero frequency is continuous for
-            // this purpose. Keep this opt-in and inspect only exact-size
-            // outputs; pending/failed queries never reach this branch.
+        } else if calibration_kind.is_some() && !data.is_null() {
             let desc = q.GetDesc();
 
             if desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT
@@ -121,14 +194,10 @@ pub(crate) unsafe extern "C" fn query_get_data(
                 let original_disjoint = result.Disjoint.as_bool();
                 if TIMESTAMP_CALIBRATION_LOG_COUNT.first_n(32).is_some() {
                     log_error!(
-                        "timestamp calibration disjoint: frequency={} disjoint={} -> {}",
+                        "timestamp calibration disjoint: frequency={} disjoint={}",
                         result.Frequency,
-                        original_disjoint,
-                        original_disjoint && result.Frequency == 0
+                        original_disjoint
                     );
-                }
-                if result.Frequency != 0 {
-                    result.Disjoint = BOOL(0);
                 }
             } else if desc.Query == D3D11_QUERY_TIMESTAMP
                 && data_size as usize == core::mem::size_of::<u64>()
