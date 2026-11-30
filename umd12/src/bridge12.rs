@@ -337,6 +337,15 @@ pub(crate) struct NativeOptionalCaps {
     pub shader_model: u32,
     pub raytracing_tier: u32,
     pub device_uuid: [u8; 16],
+    pub atomic_int64: EngineAtomicInt64,
+}
+
+/// The engine's SM 6.6 64-bit atomic support (`OPTIONS9` / `OPTIONS11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct EngineAtomicInt64 {
+    pub typed_resource: bool,
+    pub group_shared: bool,
+    pub descriptor_heap_resource: bool,
 }
 
 impl BridgeDevice12 {
@@ -386,7 +395,50 @@ impl BridgeDevice12 {
                 &mut caps.raytracing_tier,
                 &mut caps.device_uuid,
             )
-            .then_some(caps)
+            .then_some(())?;
+        caps.atomic_int64 = self.engine_atomic_int64();
+        Some(caps)
+    }
+
+    /// Ask the engine itself; a failed query leaves the cap FALSE.
+    fn engine_atomic_int64(&self) -> EngineAtomicInt64 {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS11, D3D12_FEATURE_D3D12_OPTIONS9,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS11, D3D12_FEATURE_DATA_D3D12_OPTIONS9,
+        };
+        let mut out = EngineAtomicInt64::default();
+        let Some(engine) = self.d3d12_device() else {
+            return out;
+        };
+        let mut options9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+        // SAFETY: exact API feature-data struct and matching size, writable for call.
+        if unsafe {
+            engine.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS9,
+                core::ptr::from_mut(&mut options9).cast(),
+                core::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS9>() as u32,
+            )
+        }
+        .is_ok()
+        {
+            out.typed_resource = options9.AtomicInt64OnTypedResourceSupported.as_bool();
+            out.group_shared = options9.AtomicInt64OnGroupSharedSupported.as_bool();
+        }
+        let mut options11 = D3D12_FEATURE_DATA_D3D12_OPTIONS11::default();
+        // SAFETY: as above.
+        if unsafe {
+            engine.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS11,
+                core::ptr::from_mut(&mut options11).cast(),
+                core::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS11>() as u32,
+            )
+        }
+        .is_ok()
+        {
+            out.descriptor_heap_resource =
+                options11.AtomicInt64OnDescriptorHeapResourceSupported.as_bool();
+        }
+        out
     }
 
     fn create_for_caps(luid_low: u32, luid_high: i32) -> Option<Self> {

@@ -250,6 +250,12 @@ mod v {
         D3D12DDI_SHADER_MODEL_D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042;
     pub(super) const SM_6_3: D3D12DDI_SHADER_MODEL =
         D3D12DDI_SHADER_MODEL_D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054;
+    pub(super) const SM_6_4: D3D12DDI_SHADER_MODEL =
+        D3D12DDI_SHADER_MODEL_D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062;
+    pub(super) const SM_6_5: D3D12DDI_SHADER_MODEL =
+        D3D12DDI_SHADER_MODEL_D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071;
+    pub(super) const SM_6_6: D3D12DDI_SHADER_MODEL =
+        D3D12DDI_SHADER_MODEL_D3D12DDI_SHADER_MODEL_6_6_RELEASE_0082;
 
     pub(super) const CAPS_TEXTURE_LAYOUT: D3D12DDICAPS_TYPE =
         D3D12DDICAPS_TYPE_D3D12DDICAPS_TYPE_TEXTURE_LAYOUT;
@@ -1025,6 +1031,14 @@ unsafe fn shader_caps(a: &ddi12::D3D12DDIARG_GETCAPS, data_size: usize) -> Hresu
     const TOTAL_LANE_COUNT_GUESS: ddi12::UINT = 32 * SUBGROUP_SIZE;
 
     UMD12_REFUSALS.caps_total_lane_count_guess.bump();
+    // strings:116: any AtomicInt64* cap requires SM 6.6 in the shader-model list,
+    // which [`shader_models`] reports exactly when the engine's model reaches 6.6.
+    let atomics = native_optional_caps()
+        .filter(|o| {
+            o.shader_model >= windows::Win32::Graphics::Direct3D12::D3D_SHADER_MODEL_6_6.0 as u32
+        })
+        .map(|o| o.atomic_int64)
+        .unwrap_or_default();
     let caps = ddi12::D3D12DDI_SHADER_CAPS_0084 {
         MinPrecision: v::MIN_PRECISION_NONE,
         DoubleOps: 0,
@@ -1098,20 +1112,22 @@ unsafe fn shader_caps(a: &ddi12::D3D12DDIARG_GETCAPS, data_size: usize) -> Hresu
         // of them.
         Int64Ops: 1,
         Native16BitOps: 0,
-        AtomicInt64OnTypedResource: 0,
-        AtomicInt64OnGroupShared: 0,
+        // Engine answers (OPTIONS9/OPTIONS11), gated on SM 6.6 above.
+        AtomicInt64OnTypedResource: atomics.typed_resource.into(),
+        AtomicInt64OnGroupShared: atomics.group_shared.into(),
         DerivativesInMeshAndAmplificationShaders: 0,
         WaveMMATier: v::WAVE_MMA_NONE,
-        AtomicInt64OnDescriptorHeapResource: 0,
+        AtomicInt64OnDescriptorHeapResource: atomics.descriptor_heap_resource.into(),
     };
     // SAFETY: as [`get_caps`].
     let result = unsafe { write_caps("SHADER", a.pData, data_size, caps) };
     log_error!(
-        "GetCaps SHADER: ROVs={} typed_uav_loads={} waves={} int64={} bytes={} hr={:#x}",
+        "GetCaps SHADER: ROVs={} typed_uav_loads={} waves={} int64={} atomic64={:?} bytes={} hr={:#x}",
         caps.ROVs,
         caps.TypedUAVLoadAdditionalFormats,
         caps.WaveOps,
         caps.Int64Ops,
+        atomics,
         data_size,
         result
     );
@@ -1141,15 +1157,22 @@ unsafe fn shader_caps(a: &ddi12::D3D12DDIARG_GETCAPS, data_size: usize) -> Hresu
 unsafe fn shader_models(a: &ddi12::D3D12DDIARG_GETCAPS, data_size: usize) -> Hresult {
     use windows::Win32::Graphics::Direct3D12::{
         D3D_SHADER_MODEL, D3D_SHADER_MODEL_5_1, D3D_SHADER_MODEL_6_0, D3D_SHADER_MODEL_6_1,
-        D3D_SHADER_MODEL_6_2, D3D_SHADER_MODEL_6_3,
+        D3D_SHADER_MODEL_6_2, D3D_SHADER_MODEL_6_3, D3D_SHADER_MODEL_6_4, D3D_SHADER_MODEL_6_5,
+        D3D_SHADER_MODEL_6_6,
     };
     // API shader-model values and DDI release tokens have different encodings.
-    const MODELS: [(D3D_SHADER_MODEL, ddi12::D3D12DDI_SHADER_MODEL); 5] = [
+    // The list stops at 6.6: claiming 6.7 arms strings:118/126 (AdvancedTextureOps,
+    // WriteableMSAATextures), which this UMD does not answer. The engine's own
+    // shader model still truncates the list below.
+    const MODELS: [(D3D_SHADER_MODEL, ddi12::D3D12DDI_SHADER_MODEL); 8] = [
         (D3D_SHADER_MODEL_5_1, v::SM_5_1),
         (D3D_SHADER_MODEL_6_0, v::SM_6_0),
         (D3D_SHADER_MODEL_6_1, v::SM_6_1),
         (D3D_SHADER_MODEL_6_2, v::SM_6_2),
         (D3D_SHADER_MODEL_6_3, v::SM_6_3),
+        (D3D_SHADER_MODEL_6_4, v::SM_6_4),
+        (D3D_SHADER_MODEL_6_5, v::SM_6_5),
+        (D3D_SHADER_MODEL_6_6, v::SM_6_6),
     ];
 
     let Some(optional) = native_optional_caps() else {
