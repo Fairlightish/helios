@@ -24,6 +24,30 @@ foreach ($relativePath in @("Include\vulkan\vulkan.h", "Lib\vulkan-1.lib")) {
     }
 }
 
+# Fork build shortcut: reuse clvk.dll from bundle 22.22.259.0-7e0e6b73, which this
+# script built from the same CLVK commit and clspv patches, instead of spending
+# ~2h15m rebuilding LLVM/clspv on a hosted runner. The hash pins the exact binary.
+$prebuiltRoot = Join-Path $PSScriptRoot "..\prebuilt\clvk"
+$prebuiltDll = Join-Path $prebuiltRoot "clvk.dll"
+$prebuiltCommit = "56c626132782bf083a80a6c17f5ca763be0ff8fb"
+$prebuiltSha256 = "D86E355B635899D823211E8F9C86A04ABF6AF4E3328799F5D7E36A183EFD7D83"
+if ((Test-Path -LiteralPath $prebuiltDll -PathType Leaf) -and $ClvkCommit -eq $prebuiltCommit) {
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $prebuiltDll).Hash
+    if ($actual -ne $prebuiltSha256) { throw "Prebuilt clvk.dll hash $actual does not match $prebuiltSha256." }
+    New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+    Copy-Item -LiteralPath $prebuiltDll -Destination (Join-Path $OutputDir "clvk.dll") -Force
+    Set-Content -LiteralPath (Join-Path $OutputDir "clvk-commit.txt") -Value $ClvkCommit -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $OutputDir "clvk-repository.txt") -Value $ClvkRepository -Encoding ascii
+    $appliedPatches = if (Test-Path -LiteralPath $ClspvPatchDir -PathType Container) {
+        @(Get-ChildItem -LiteralPath $ClspvPatchDir -Filter "*.patch" -File | Sort-Object Name | ForEach-Object { $_.Name })
+    } else { @() }
+    Set-Content -LiteralPath (Join-Path $OutputDir "clspv-patches.txt") -Value ($appliedPatches -join "`n") -Encoding ascii
+    New-Item -ItemType Directory -Force -Path (Join-Path $OutputDir "licenses") | Out-Null
+    Copy-Item -Path (Join-Path $prebuiltRoot "licenses\*") -Destination (Join-Path $OutputDir "licenses") -Force
+    Write-Host "Reused prebuilt CLVK $prebuiltCommit ($actual); artifact staged at $OutputDir"
+    return
+}
+
 if (Test-Path -LiteralPath $SourceRoot) { Remove-Item -LiteralPath $SourceRoot -Recurse -Force }
 if (Test-Path -LiteralPath $BuildRoot) { Remove-Item -LiteralPath $BuildRoot -Recurse -Force }
 
