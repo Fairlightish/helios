@@ -158,38 +158,33 @@ jobs:
           retention-days: 14
 
   mesa_x86:
-    name: Mesa Venus Vulkan and Zink OpenGL (WoW64 x86)
+    # MSYS2 dropped the MINGW32 (mingw-w64-i686-*) packages this job installed, so
+    # the WoW64 Mesa can no longer be built here. Reuse the hash-pinned x86 Venus and
+    # Zink ICDs from bundle 22.22.259.0-7e0e6b73 (Mesa e30ab640). Only 32-bit
+    # Vulkan/OpenGL applications use them; packaging re-signs them.
+    name: Mesa Venus Vulkan and Zink OpenGL (WoW64 x86, prebuilt)
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
           fetch-depth: 1
-      - name: Initialize Mesa fork
+      - name: Stage prebuilt WoW64 Mesa runtime
         shell: pwsh
-        run: git submodule update --init icd/mesa
-      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884
-        with:
-          msystem: MINGW32
-          update: true
-          install: >-
-            git
-            mingw-w64-i686-gcc
-            mingw-w64-i686-meson
-            mingw-w64-i686-ninja
-            mingw-w64-i686-python
-            mingw-w64-i686-python-mako
-            mingw-w64-i686-python-packaging
-            mingw-w64-i686-python-yaml
-            mingw-w64-i686-pkgconf
-            mingw-w64-i686-vulkan-headers
-            mingw-w64-i686-vulkan-loader
-            bison
-            flex
-      - name: Build WoW64 Mesa runtime
-        shell: msys2 {0}
-        run: bash ./ci/windows/build-mesa.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/helios-mesa-x86"
+        run: |
+          $expected = @{
+            "vulkan_virtio.dll"  = "A96EF326D42F44CEEEAE450A39B55079C83204B95EB774493DEB2AAC26B8A5EC"
+            "libgallium_wgl.dll" = "9DAA9DFA2580304B5F8C2CB1FB5A312F51AA4DDC87296243B4E42989AB6A70A2"
+          }
+          $out = Join-Path $env:RUNNER_TEMP "helios-mesa-x86"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          foreach ($name in $expected.Keys) {
+            $src = Join-Path "ci/prebuilt/mesa-x86" $name
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $src).Hash
+            if ($actual -ne $expected[$name]) { throw "$name hash $actual does not match $($expected[$name])" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $out $name)
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: helios-mesa-x86
